@@ -9,18 +9,7 @@ from langchain_core.callbacks import get_usage_metadata_callback
 from orchestrator import TaskState, create_app
 from orchestrator.config import (get_planner_llm, get_executor_llm,
                                  get_subtask_reviewer_llm, get_reviewer_llm)
-from eval.judge import cast_judgement, judge_llm, CategoryName
-try:
-    from eval.pricing import load_pricing, compute_costs
-except ImportError:
-    # eval/pricing.py отсутствует — стоимость не считаем (поля cost_rub будут пустыми)
-    def load_pricing(path=None):
-        return {}
-
-    def compute_costs(model_usage, pricing):
-        for u in model_usage.values():
-            u["cost_rub"] = None
-        return 0.0, list(model_usage)
+from .judge import cast_judgement, judge_llm, CategoryName
 
 load_dotenv()
 
@@ -28,9 +17,9 @@ load_dotenv()
 # Пока 1 — лишние токены не тратим. Управляется переменной окружения EVAL_RUNS.
 RUNS = int(os.getenv("EVAL_RUNS", "1"))
 
-# Пути. Базовая директория — рядом с этим скриптом; EVAL_DIR можно переопределить
-# (используется в тестах, чтобы не писать в рабочий eval/).
-EVAL_DIR = Path(os.getenv("EVAL_DIR", Path(__file__).resolve().parent / "eval"))
+# Пути. Базовая директория — папка этого модуля (benchmarks/llm_as_a_judge: здесь
+# tasks.jsonl и runs/); EVAL_DIR можно переопределить (используется в тестах).
+EVAL_DIR = Path(os.getenv("EVAL_DIR", Path(__file__).resolve().parent))
 TASKS_FILE = EVAL_DIR / "tasks.jsonl"
 RUNS_DIR = EVAL_DIR / "runs"
 
@@ -102,18 +91,19 @@ def make_run_dir():
     run_dir.mkdir(parents=True, exist_ok=True)
     return run_id, run_dir
 
-async def main():
-    orchestrator_app = create_app()
-
-    singular_llm = ChatOpenAI(
-        model=os.environ["PLANNER_MODEL"],
-        api_key=os.getenv("PLANNER_API_KEY", os.environ["API_KEY"]),
-        base_url=os.getenv("PLANNER_BASE_URL", os.environ["BASE_URL"]),
-        temperature=0.3,
-        timeout=600,
-        max_retries=0,
-    )
-
+async def main(orchestrator_app=None, singular_llm=None):
+    # Системы можно передать снаружи (run_tests.py); иначе собираем сами (прямой запуск).
+    if orchestrator_app is None:
+        orchestrator_app = create_app()
+    if singular_llm is None:
+        singular_llm = ChatOpenAI(
+            model=os.environ["PLANNER_MODEL"],
+            api_key=os.getenv("PLANNER_API_KEY", os.environ["API_KEY"]),
+            base_url=os.getenv("PLANNER_BASE_URL", os.environ["BASE_URL"]),
+            temperature=0.3,
+            timeout=600,
+            max_retries=0,
+        )
     # --- Папка прогона: результаты, копия задач и параметры моделей ---
     run_id, run_dir = make_run_dir()
     shutil.copy(TASKS_FILE, run_dir / "tasks.jsonl")
@@ -135,7 +125,6 @@ async def main():
     with open(run_dir / "params.json", "w", encoding="utf-8") as f:
         json.dump(params, f, ensure_ascii=False, indent=2)
 
-    pricing = load_pricing()
     print(f"Прогон {run_id}: результаты сохраняются в {run_dir}")
 
     with    (open(TASKS_FILE, 'r', encoding='utf-8') as f, 
@@ -192,10 +181,6 @@ async def main():
                 if final_answer_A.strip() == "":
                     task_failed = True
 
-                cost_rub, unknown = compute_costs(model_usage, pricing)
-                for m in unknown:
-                    print(f"[pricing] нет цены для модели {m} — дополните eval/pricing.json")
-
                 pipeline_summary = { 
                     "id": line_dict["id"],
                     "run": run,
@@ -203,7 +188,6 @@ async def main():
                     "failed": task_failed,
                     "rev_count": revision_count,
                     "model_usage": model_usage,
-                    "cost_rub": cost_rub,
                     "result": final_answer_A
                 }
 
@@ -233,17 +217,12 @@ async def main():
                 if final_answer_B.strip() == "":
                     task_failed = True
 
-                cost_rub, unknown = compute_costs(model_usage, pricing)
-                for m in unknown:
-                    print(f"[pricing] нет цены для модели {m} — дополните eval/pricing.json")
-                
                 singular_summary = { 
                     "id": line_dict["id"],
                     "run": run,
                     "no_response": technical_fail,
                     "failed": task_failed,
                     "model_usage": model_usage,
-                    "cost_rub": cost_rub,
                     "result": final_answer_B
                 }
 
@@ -265,6 +244,7 @@ async def main():
                 #   3) для задач с verifiable/expected в tasks.jsonl судью не звать вообще —
                 #      заменить детерминированной проверкой (regex «Ответ: N», прогон кода):
                 #      дешевле и объективнее любого судьи.
+                
                 if not final_answer_A.strip() or not final_answer_B.strip():
                     final_winner, rule_note = decide_without_judge(final_answer_A, final_answer_B)
                     judge_summary = {

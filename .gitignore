@@ -180,4 +180,9 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 
-eval/runs
+benchmarks/gaia/pace_runs
+benchmarks/gaia/images
+benchmarks/gaia/gaia.jsonl
+
+benchmarks/llm_as_a_judge/runs
+benchmarks/llm_as_a_judge/tasks.jsonl
